@@ -1,0 +1,12 @@
+{
+  "name": "gargantua-recycle-bin",
+  "version": "1.0.0",
+  "description": "黑洞回收站桌面挂件：拖文件进黑洞=删除，实时引力透镜扭曲桌面",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^31.0.0"
+  }
+}
