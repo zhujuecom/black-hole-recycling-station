@@ -1,0 +1,4 @@
+node_modules/
+bhpin.dll
+running.pid
+.wake
