@@ -17,5 +17,5 @@
 - 本项目不是网站，没有 `scripts/check_site.py` 或网页检查工作流；若后续接入自动检查，以工作流为准。
 
 ## 本机环境备注
-- WorkBuddy 的 GitHub 连接器是 OAuth 授权，无仓库写权限（403）；沙箱也拦截带令牌联网上传。
-- 需要推送时由用户在本机终端运行上传脚本，令牌只从环境变量 `GITHUB_TOKEN` 读取，不写入仓库或对话。
+- 项目已通过 Git 关联远程仓库 `origin`（https://github.com/zhujuecom/black-hole-recycling-station.git），本地改动确认后直接提交并 `git push` 到 main。
+- 推送凭据由 Git Credential Manager 通过浏览器 OAuth 授权并记住，无需手动配置令牌或上传脚本。
