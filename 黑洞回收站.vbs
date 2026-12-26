@@ -5,12 +5,13 @@ Option Explicit
 
 Dim ws, fso, projDir, pidPath, wakePath, tmpOut, pid, alive, out, tf
 
-projDir = "C:\Users\33624\Downloads\Compressed\black-hole-recycling-station-master"
-pidPath = projDir & "\running.pid"
-wakePath = projDir & "\.wake"
-
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set ws = CreateObject("WScript.Shell")
+
+' 自动定位到本脚本所在目录，克隆/搬家后无需改路径
+projDir = fso.GetParentFolderName(WScript.ScriptFullName)
+pidPath = projDir & "\running.pid"
+wakePath = projDir & "\.wake"
 
 alive = False
 
