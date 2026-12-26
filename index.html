@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<title>Gargantua Widget</title>
+<style>
+  html, body { margin:0; padding:0; width:100%; height:100%; background:transparent; overflow:hidden; }
+  canvas { display:block; width:100vw; height:100vh; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<script>
+const { ipcRenderer, webUtils } = require('electron');
+
+// 自诊断：任何未捕获错误都弹窗显示，不再无声失败
+function fatal(msg) {
+  ipcRenderer.send('fatal-error', String(msg));
+}
+window.onerror = (m, src, line, col, err) => { fatal((err && err.stack) || m + ' @' + line + ':' + col); };
+window.onunhandledrejection = e => { fatal(e.reason && e.reason.stack || e.reason); };
+
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl', { antialias:false, alpha:true, premultipliedAlpha:true });
+if (!gl) fatal('WebGL 初始化失败：显卡或驱动不支持。');
+
+let winInfo = null;   // { win:{x,y,w,h}, screen:{x,y,w,h}, scale }
+ipcRenderer.on('win-info', (e, info) => {
+  winInfo = info;
+  resize();   // 跨屏拖动时 DPI 可能变化，重设渲染分辨率
+});
+
+function resize() {
+  // 超采样上限收紧到 1.5x：足够抗锯齿，比 2x 少渲染 ~44% 像素（省 GPU）
+  const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1.25), 1.5);
+  canvas.width  = innerWidth  * dpr;
+  canvas.height = innerHeight * dpr;
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+addEventListener('resize', resize);
+resize();
+
+// ---------- 桌面画面捕获：跟随挂件所在屏幕 ----------
+const video = document.createElement('video');
+let capReady = false;
+let capStream = null;
+
+async function startCapture() {
+  const id = await ipcRenderer.invoke('get-capture-id');
+  if (!id) return;
+  try {
+    if (capStream) {
+      capStream.getTracks().forEach(t => t.stop());
+      capStream = null; capReady = false;
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        mandatory: {
+          chromeMediaSource: 'desktop',
+          chromeMediaSourceId: id,
+          maxFrameRate: 30
+        }
+      }
+    });
+    capStream = stream;
+    video.srcObject = stream;
+    video.onloadedmetadata = () => { video.play(); capReady = true; };
+    // 捕获流失效自恢复（息屏/锁屏/驱动重置后 track 会 ended，透镜区域变黑）
+    const track = stream.getVideoTracks()[0];
+    if (track) track.onended = () => { capReady = false; setTimeout(startCapture, 1500); };
+  } catch (e) { /* 无权限则无透镜，仅黑洞+盘 */ }
+}
+startCapture();
+
+// 挂件被拖到另一块屏幕 → 重新捕获对应屏幕
+ipcRenderer.on('display-changed', () => { startCapture(); });
+
+const deskTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, deskTex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+function uploadDesk() {
+  if (!capReady || video.videoWidth === 0) return false;
+  gl.bindTexture(gl.TEXTURE_2D, deskTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+  return true;
+}
+
+const vsrc = `
+attribute vec2 aPos;
+void main(){ gl_Position = vec4(aPos,0.,1.); }
+`;
+
+const fsrc = `
+precision highp float;
+uniform vec2  uRes;
+uniform float uTime;
+uniform float uFeed;
+uniform float uSuck;
+uniform float uBinGlow;   // 进食态亮度 0~1：回收站有文件=炽亮(进食中)，空腹=暗淡
+uniform sampler2D uDesk;
+uniform float uHasDesk;
+uniform vec4  uWinRect;   // 窗口物理像素 x,y,w,h
+uniform vec2  uScreen;    // 屏幕物理像素 w,h
+uniform vec3  uColI;      // 吸积盘内侧颜色（已含亮度）
+uniform float uLensStr;   // 引力透镜扭曲强度倍率（1=默认）
+uniform float uLensRange; // 引力透镜范围倍率（1=默认，<1收紧 >1画布扩大）
+uniform float uSmokeW;    // 烟带宽度（默认6.8，越大越宽）
+uniform float uSmokeFade; // 烟带渐隐长度系数（默认1.7，越小尾巴越长越缓）
+uniform float uDiskFade;  // 盘面中层→外缘渐隐强度（默认0=关闭，越大向外淡出越快）
+uniform float uSpin;      // 吸积盘转速倍率（1=默认，0.1~3）
+uniform vec3  uColM;      // 吸积盘中间颜色
+uniform vec3  uColO;      // 吸积盘外侧颜色
+
+#define STEPS 260
+#define PI 3.14159265
+
+// 哈希（Hoskins无正弦哈希+周期折叠）：
+// 旧版 fract(p*123.34) 在坐标大于几千后，float32乘法的量化步长超过fract所需
+// 精度，哈希输出开始大量撞值——纹理坐标里带uTime相位项会随运行时间无限增长，
+// 于是"刚打开正常→几分钟后摩尔纹→更久变雪花"（退化程度随坐标量级逐步加深）。
+// 先mod(p,128)把坐标永远折叠回小数值区间（噪声变成周期128的无缝平铺，
+// 远大于可见范围，肉眼不可见），再用小系数乘法哈希，运行多久精度都不衰减
+float hash21(vec2 p){
+  p = mod(p, 128.);
+  vec3 p3 = fract(vec3(p.xyx) * .1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float noise(vec2 p){
+  // 入口先折叠：uTime相位项会让坐标无限增长，float32下大坐标的floor/fract
+  // 小数精度逐渐丢失（插值权重变阶梯状）。折叠后坐标永远在[0,128)满精度区间，
+  // 且与hash21的mod周期一致，噪声无缝平铺、任意运行时长不退化
+  p = mod(p, 128.);
+  vec2 i=floor(p), f=fract(p);
+  f=f*f*(3.-2.*f);
+  return mix(mix(hash21(i),hash21(i+vec2(1,0)),f.x),
+             mix(hash21(i+vec2(0,1)),hash21(i+vec2(1,1)),f.x),f.y);
+}
+float fbm(vec2 p){
+  float v=0., a=.5;
+  for(int i=0;i<3;i++){ v+=a*noise(p); p*=2.13; a*=.5; }
+  return v;
+}
+// 大尺度云团噪声：只2层octave、坐标放大倍数更小(1.9)，比fbm更"粗"更"块"，
+// 专门用来制造气体团块那种大片厚薄不均的观感，而不是细密纹理
+float fbmBig(vec2 p){
+  float v=0., a=.6;
+  v += a*noise(p); p*=1.9; a*=.4;
+  v += a*noise(p);
+  return v;
+}
+// ===== 角向周期化采样（v67）=====
+// ang=atan()在正负180度处有2pi跳变，噪声在ang*k坐标上直接采样会在这条
+// 方位线上左右对不上——形成一条固定方向、随转动相位时隐时现的径向接缝。
+// 修法：全圆周上按权重混合 ang 与 ang-2pi 两次采样，w在-pi处=0、+pi处=1，
+// 接缝两端取值严格相等，数学上连续（经典的非周期噪声环形化技巧）
+float fbmBigPer(float xc, float ang, float k, float yoff){
+  float w = ang*.15915494 + .5;
+  return mix(fbmBig(vec2(xc, ang*k + yoff)),
+             fbmBig(vec2(xc, (ang - 6.2831853)*k + yoff)), w);
+}
+float fbmBigPerX(float ang, float k, float xoff, float yc){
+  float w = ang*.15915494 + .5;
+  return mix(fbmBig(vec2(ang*k + xoff, yc)),
+             fbmBig(vec2((ang - 6.2831853)*k + xoff, yc)), w);
+}
+float fbmPerX(float ang, float k, float xoff, float yc){
+  float w = ang*.15915494 + .5;
+  return mix(fbm(vec2(ang*k + xoff, yc)),
+             fbm(vec2((ang - 6.2831853)*k + xoff, yc)), w);
+}
+// 带LOD衰减的fbm：lod=1保留完整3层细节(内圈)，lod=0只留最粗第1层(外圈)。
+// 外圈视线接近掠射，同一像素覆盖的盘面弧长远大于内圈，高频层(第2/3层)的
+// 空间频率已经超出像素分辨率——继续采样只会产生逐帧不相关的随机值(摩尔纹/雪花)，
+// 而且这些雪花会盖住底下真实的转动信号，让外圈"看起来不转"。
+// 按LOD提前把这些走样风险层的振幅衰减掉，从根源上避免走样，而不是转速问题。
+// 注意第0层也要衰减：它沿半径方向每变化约0.9就一个噪声周期，整个盘会排出十几圈
+// 同心细纹；掠射区域这些细纹密集堆叠，会完全盖住大尺度团块的浓淡起伏，
+// 让外圈看起来只有"密密麻麻的丝纹"而没有团块感。衰减到0.35保留基本质感即可。
+float fbmLod(vec2 p, float lod){
+  float v=0., a=.5;
+  float amp0 = 0.35 + 0.65*smoothstep(0.0, 0.6, lod);
+  float amp1 = smoothstep(0.0, 0.5, lod);
+  float amp2 = smoothstep(0.35, 1.0, lod);
+  v += a*amp0*noise(p); p*=2.13; a*=.5;
+  v += a*amp1*noise(p); p*=2.13; a*=.5;
+  v += a*amp2*noise(p);
+  return v;
+}
+
+vec4 diskShade(vec3 p, vec3 rd, float feed){
+  float r = length(p.xz);
+  float ang = atan(p.z,p.x);
+  float omega = 6.5/(r*sqrt(r));
+  float inner = smoothstep(2.3, 4.0, r);
+  // v69: 外圈烟带回归——当年删外圈是因为高频细纹在掠射区走样（锯齿/密环），
+  // 现在纹理体系全是低频团块+条带（fbmBig两层粗octave），走样温床已不存在。
+  // 高斯尾恢复满宽(uSmokeW默认6.8)，收尾区间拉长到13.4并二次平滑，末梢绵长渐隐
+  float outer = exp(-pow(max(r-4.5,0.)/uSmokeW, 2.));
+  float tip = 1. - smoothstep(6.2, 13.4, r);
+  tip = tip*tip*(3.0 - 2.0*tip);
+  float fade = inner * outer * tip;
+  // 盘面渐隐（设置面板可调，默认0=关闭）
+  fade *= exp(-max(r-4.5,0.) * uDiskFade);
+
+  // 细密纹理相位限速（v52核心修复）：内圈omega很大，若直接驱动高频fbm纹理，
+  // 每帧(1/30s)相位推进量会超过噪声格距(=1)，逐帧采到完全不相关的随机值——
+  // 这就是"转着转着冒雪花噪点"的根因(时域走样)。
+  // 限幅omega_tex只影响细密纹理(s1/s2/fl)，大尺度旋臂(arm)仍用真实omega，
+  // "内圈转得快"的视觉特征不受影响
+  // 转速倍率乘在限幅之前：调快时中外圈如实加速，内圈到达安全上限后封顶——
+  // 上限.42是防时域走样的硬约束（相位步进不能超噪声格距），任何倍率都不破
+  float omega_tex = min(omega * uSpin, .42);
+  // 径向域扭曲：用一层沿角向缓变的低频噪声推挤径向坐标，
+  // 让纹理条纹的圈宽忽宽忽窄（原先r*1.1均匀采样，每圈宽度完全一致，
+  // 看起来像规则的同心环刻度）。扭曲量最大±1.3个半径单位，
+  // 且只随角度/半径缓变，不引入新的高频走样
+  float rWarp = r + 2.6*(fbmPerX(ang, 1.3, r*.22, r*.16 + 7.3) - .5);
+
+  // ===== 循环平流（v64 结构性修复）=====
+  // 病根：所有时间相位(omega_tex*uTime*K)随运行时长无限增大，浮点数在大坐标
+  // 下小数精度逐级丢失——刚打开正常，渐渐摩尔纹，再退化成雪花；退化快慢
+  // 取决于GPU实际精度，换哈希函数治不了坐标本身的增长。
+  // 修法：把"单条相位无限前进"改成"两条错开半周期的有限片段交替前进"——
+  // 相位永远被折回 [-12,+12] 秒等效范围（坐标量级恒定在启动后几秒的水平），
+  // 每条片段在自己重置的瞬间混合权重恰好为0，交叉淡化完全掩盖重置跳变，
+  // 肉眼看是连续的湍流流动。挂一整天坐标也不会比启动时大。
+  float cyc = uTime / 24.0;
+  float f1 = fract(cyc), f2 = fract(cyc + .5);
+  float ph1 = (f1 - .5) * 24.0;
+  float ph2 = (f2 - .5) * 24.0;
+  float wCyc = smoothstep(.25, .75, 1. - abs(2.*f1 - 1.));
+
+  // ===== v66: 四层不同尺度云团 + 尺度选择场（数量更多、大小随机）=====
+  // 四层角向频率1.7/3.1/8.5/13的云团场（大→小），各自随盘差速转动。
+  // 中心化叠加（各层减0.5再加权求和）：避免多层平均互相稀释，小团块不会被
+  // 大团块的平缓起伏抹平——这是v65初版三层直接mix时团块数不升反降的教训。
+  // 尺度选择场szSel决定各区域大小团块的权重：有的区域一整块大团，
+  // 有的区域一串小团，大小分布随机不重复。全部双片段循环平流，相位有界
+  // ===== v68: 大团块 + 细长条带（拉伸团块模拟纹理）=====
+  // clump1/2仍是大中团块（浓淡基底）；原来的两层小团块换成"细长条带"层——
+  // 径向频率调高(1.8/3.0)、角向频率调低(1.2/0.9)，噪声团在角向被拉长成
+  // 顺着转动方向流动的丝缕状条带，宽窄由噪声自然决定（不是均匀刻线），
+  // 再叠加rWarp径向扭曲，条带自然弯曲不成同心环。全部保持双片段循环平流
+  float ca  = fbmBigPer(rWarp*.50 + 2.1, ang, 1.7, -omega_tex*ph1*9.);
+  float cb  = fbmBigPer(rWarp*.50 + 2.1, ang, 1.7, -omega_tex*ph2*9.);
+  float clump1 = mix(cb, ca, wCyc);
+  float c2a = fbmBigPer(rWarp*.35 + 7.7, ang, 3.1, -omega_tex*ph1*13. + 5.);
+  float c2b = fbmBigPer(rWarp*.35 + 7.7, ang, 3.1, -omega_tex*ph2*13. + 5.);
+  float clump2 = mix(c2b, c2a, wCyc);
+  // 细长条带层1：中等拉伸（径向1.8/角向1.2），主纹理
+  float c3a = fbmBigPer(rWarp*1.8 + 13.4, ang, 1.2, -omega_tex*ph1*15. + 9.);
+  float c3b = fbmBigPer(rWarp*1.8 + 13.4, ang, 1.2, -omega_tex*ph2*15. + 9.);
+  float strk1 = mix(c3b, c3a, wCyc);
+  // 细长条带层2：更细的丝缕（径向3.0/角向0.9），辅助细节
+  float c4a = fbmBigPer(rWarp*3.0 + 21.7, ang, .9, -omega_tex*ph1*17. + 2.6);
+  float c4b = fbmBigPer(rWarp*3.0 + 21.7, ang, .9, -omega_tex*ph2*17. + 2.6);
+  float strk2 = mix(c4b, c4a, wCyc);
+
+  // 尺度选择场：决定各区域偏团块还是偏条带（分布随机成片）
+  float sza = fbmBigPerX(ang, 1.1, r*.28 + ph1*.04, r*.33 - ph1*.03 + 3.3);
+  float szb = fbmBigPerX(ang, 1.1, r*.28 + ph2*.04, r*.33 - ph2*.03 + 3.3);
+  float szSel = smoothstep(.30, .70, mix(szb, sza, wCyc));
+  float wBig = 1. - szSel;
+
+  // 中心化加权叠加：团块基底 + 条带纹理
+  float cl = .5 + (clump1-.5)*.50*wBig + (clump2-.5)*.35
+                + (strk1-.5)*(.40 + .25*szSel) + (strk2-.5)*.28*szSel;
+  float clS = smoothstep(.36, .64, cl);
+  float streak = mix(.4, 2.0, clS);
+
+  // 团块同时驱动透明度浓淡（浓处更实、稀处更透），r>3.2起效，
+  // 不动内圈光环的干净渐变；这是"看得见的厚薄"的关键
+  float clGate = smoothstep(3.2, 5.0, r);
+  fade *= mix(1.0, .55 + .9*clS, clGate);
+
+  // ===== v69: 边缘气体流动层 =====
+  // 外圈(r>6)专属的流动条带：角向流速比内层条带快(相位系数22/26)，
+  // 拉得更长(角向0.7/0.5)，直接雕刻透明度——边缘的气体丝缕明显地
+  // 顺着转动方向滑动、聚散。双片段循环平流+角向周期化，无走样无接缝
+  float fa1 = fbmBigPer(rWarp*1.3 + 31.2, ang, .7, -omega_tex*ph1*22. + 4.4);
+  float fb1 = fbmBigPer(rWarp*1.3 + 31.2, ang, .7, -omega_tex*ph2*22. + 4.4);
+  float flow1 = mix(fb1, fa1, wCyc);
+  float fa2 = fbmBigPer(rWarp*2.2 + 40.9, ang, .5, -omega_tex*ph1*26. + 8.8);
+  float fb2 = fbmBigPer(rWarp*2.2 + 40.9, ang, .5, -omega_tex*ph2*26. + 8.8);
+  float flow2 = mix(fb2, fa2, wCyc);
+  float flowV = smoothstep(.30, .70, flow1*.6 + flow2*.4);
+  // 流动权重从r=6渐入，越靠外流动感越主导；调制深度大(0.30~1.55)
+  float flowGate = smoothstep(6.0, 9.5, r);
+  fade *= mix(1.0, .30 + 1.25*flowV, flowGate);
+  // 边缘蚕食：最外侧轮廓被流动场啃出凹凸，随转动实时变化——
+  // 外缘不再是光滑的固定弧线，而是活的气体边界
+  float erode = smoothstep(8.0, 12.8, r);
+  fade *= max(1.0 - erode*.65*(1.0 - flowV), 0.03);
+  // 亮度同步呼应流动（同一场驱动，浓处亮稀处暗，气流感一致）
+  streak *= mix(1.0, .55 + .9*flowV, flowGate);
+
+  // 三段温度色（可在设置面板自定义）：盘恢复长版，色标终点同步回到10.5
+  float t = clamp((r-2.3)/(10.5-2.3), 0., 1.);
+  vec3 col = mix(uColI, uColM, smoothstep(.05, .40, t));
+  col = mix(col, uColO, smoothstep(.45, .85, t));
+  // 末梢向亮暖色收敛：尾巴末端是发光余晖而不是深色针（v60验证有效）
+  float tipWarm = smoothstep(10.2, 13.2, r) * 0.55;
+  col = mix(col, uColM, tipWarm);
+
+  float v = .48/sqrt(max(r,1.5));
+  vec3 vel = normalize(vec3(-p.z,0.,p.x)) * v;
+  float dopp = 1./(1. - dot(vel,-rd));
+  float beam = pow(clamp(dopp,.5,2.2), 2.2);
+  // 末梢多普勒收敛：防止两端极端红移形成刺眼硬边（v59验证有效）
+  float tipSoft = 1.0 - smoothstep(8.5, 13.0, r);
+  beam = 1.0 + (beam - 1.0) * (0.35 + 0.65*tipSoft);
+  col = mix(col*vec3(1.02,.72,.5), col*vec3(1.,1.02,1.06), clamp((beam-.5)/1.7,0.,1.));
+
+  // ===== v70: 引力红移 =====
+  // 光从引力井爬出损失能量：g=sqrt(1-rs/r)（本尺度视界rs=1）。
+  // 内缘g~0.75→亮度压暗、蓝绿分量衰减偏红，"光被拖住"的沉重感；
+  // 外圈g→1不受影响。*1.3在中半径处归一，不改盘整体曝光
+  float gred = sqrt(max(1. - 1./r, .04));
+  col *= vec3(1., pow(gred, .7), pow(gred, 1.4));
+  float gDim = pow(gred, 2.4) * 1.3;
+
+  // ===== v70: 热点闪耀 =====
+  // 真实吸积盘会随机爆发局部热点(如Sgr A*观测)。两个独立通道，
+  // 每周期(16s/25s)掷骰子决定本轮是否爆发、位置(半径/方位)与强度；
+  // 热点随盘面差速转动，快升缓降后消散，约三成周期静默。
+  // 两周期都整除uTime回绕值24000且不加时间偏移——回绕瞬间双通道
+  // 均处包络零点，无跳变；16/25互质错开，两通道极少同步爆发
+  float hot = 0.;
+  for(int k=0; k<2; k++){
+    float P = k==0 ? 16.0 : 25.0;
+    float cycN = floor(uTime/P);
+    float t01 = fract(uTime/P);
+    float h1 = hash21(vec2(cycN*.73 + 11.3, float(k)*7.7 + 3.1));
+    float hb = hash21(vec2(cycN*.41 + 5.9,  float(k)*9.1 + 8.4));
+    float hc = hash21(vec2(cycN*.89 + 2.2,  float(k)*4.3 + 1.7));
+    float amp = step(.30, h1) * (.6 + 1.4*h1);
+    float rH = mix(2.9, 6.8, hb);
+    float omH = 6.5/(rH*sqrt(rH)) * uSpin;
+    float angH = hc*6.2831853 - omH * t01 * P;
+    float d = mod(ang - angH + PI, 6.2831853) - PI;
+    float blob = exp(-d*d/.245 - (r-rH)*(r-rH)/.605);
+    float env = smoothstep(.02, .10, t01) * (1. - smoothstep(.25, .85, t01));
+    hot += amp * env * blob;
+  }
+
+  float bright = fade * streak * beam * gDim * 6.2;
+  bright *= 1. + 2.4*hot;
+  fade = min(fade * (1. + .45*hot*clamp(hot,0.,1.)), 1.);
+  // 状态感知：有文件=进食中(炽亮)，清空=空腹(暗淡)；再叠加吞噬脉冲(feed)
+  bright *= mix(.30, 1.05, uBinGlow) * (1. + 1.3*feed);
+  bright *= 1. + 2.2*uSuck*exp(-abs(r-3.2));
+  return vec4(col * bright, pow(fade, .6));
+}
+
+void main(){
+  // uvWin: 窗口归一化坐标（边缘≈±0.5）——用于透镜外缘收零和窗口边缘渐隐
+  vec2 uvWin = (gl_FragCoord.xy - .5*uRes)/min(uRes.x,uRes.y);
+
+  float rot = -15. * PI / 180.;
+  float rc = cos(rot), rsn = sin(rot);
+  uvWin = mat2(rc, -rsn, rsn, rc) * uvWin;
+
+  // 透镜范围放大时窗口画布同步变大（主进程调整窗口尺寸）：
+  // uv 乘回倍率 → 黑洞/吸积盘保持原物理大小，多出的画布全部留给透镜长尾
+  vec2 uv = uvWin * max(uLensRange, 1.);
+
+  // 相机：v42基线俯视角度
+  vec3 ro = vec3(0., 4.2, -59.8);
+  vec3 ta = vec3(0.);
+  vec3 fw = normalize(ta-ro);
+  vec3 rt = normalize(cross(fw, vec3(0.,1.,0.)));
+  vec3 up = cross(rt, fw);
+  vec3 rd0 = normalize(fw*1.2 + uv.x*rt + uv.y*up);
+
+  vec3 p = ro;
+  vec3 v = rd0;
+  // 每像素抖动起点：打散步进量化造成的锯齿/条带
+  p += v * (hash21(gl_FragCoord.xy) * .11);
+  vec3 hv = cross(p, v);
+  float h2 = dot(hv,hv);
+
+  vec3 disk = vec3(0.);
+  float trans = 1.;
+  bool captured = false;
+  vec3 prevP = p;
+  // 盘面渐隐（薄纱模式）：按命中半径加权统计外圈占比，只降透明度不降亮度
+  float veilN = 0., veilW = 0.;
+  // v70: 光子球(r=1.5)最近逼近距离——越贴近，光线绕行圈数越多、
+  // 沿途扫过的盘面发光叠加越强，用于光子环聚焦增亮
+  float phMin = 99.;
+
+  for(int i=0;i<STEPS;i++){
+    float r2 = dot(p,p);
+    float r = sqrt(r2);
+    if(r < 1.){ captured = true; break; }
+    if(r > 90. && dot(p,v) > 0.) break;
+    phMin = min(phMin, abs(r - 1.5));
+
+    float dt = .07 + .07*clamp(r-1.,0.,8.);
+    vec3 acc = -1.5 * h2 * p / (r2*r2*r);
+    v += acc * dt;
+    prevP = p;
+    p += v * dt;
+
+    if(p.y * prevP.y < 0.){
+      float f = prevP.y/(prevP.y - p.y);
+      vec3 hit = mix(prevP, p, f);
+      float hr = length(hit.xz);
+      if(hr > 2.0 && hr < 13.5){
+        vec4 e = diskShade(hit, normalize(v), uFeed);
+        disk += e.rgb * trans;
+        float w = e.a * trans;
+        veilN += exp(-max(hr-4.5, 0.) * uDiskFade) * w;
+        veilW += w;
+        trans *= 1. - .68*e.a;
+        if(trans < .02) break;
+      }
+    }
+  }
+
+  // v70: 光子环聚焦增亮——贴着光子球掠过的光线绕行多圈，亮度理应叠加。
+  // 增益在tone mapping之前施加（学v17旋臂教训：后置会被曝光饱和洗白——
+  // 但这里要的就是"全图最亮最细的一根线"，前置让它顶到饱和恰好是目标），
+  // 仅对已有盘面发光的光线增益（disk>0），阴影内侧不会凭空发光
+  float phFocus = 1. - smoothstep(.0, .55, phMin);
+  disk *= 1. + 2.6 * phFocus * phFocus;
+
+  // 吸积盘发光：单独做色调映射（桌面画面绝不参与，避免变灰）
+  vec3 diskCol = disk/(disk+.6);
+  diskCol = pow(diskCol, vec3(.82));
+
+  // 黑色烟带：暗弱区向黑衰减（幂提高→烟带更暗更明显，但仍连续）
+  float dens = clamp((1.-trans)*2.2, 0., 1.);
+  float lum = pow(dens, .78);
+  diskCol = diskCol * lum;
+
+  // 盘核心实体化 + 外缘渐隐：
+  // 最外围黑边已去除——暗弱区的透明度跟随发光强度（不发光=透明），
+  // 桌面不再被压出一圈黑晕；core 保证盘本体快速升到全不透明（不透出桌面）
+  float glow = clamp(max(max(diskCol.r, diskCol.g), diskCol.b) * 2.2, 0., 1.);
+  float tail = (1. - exp(-dens*uSmokeFade)) * glow;
+  float core = smoothstep(.18, .5, dens);
+  float diskStrength = max(tail, core);
+
+  // ---- 引力透镜：弯折后的光线采样桌面，保持原色 ----
+  vec3 deskCol = vec3(0.);
+  float lensStrength = 0.;
+  if(!captured && uHasDesk > .5){
+    vec3 vn = normalize(v);
+    vec3 dev = vn - rd0;
+    float deflMag = length(dev);
+    // 物理型长尾透镜：偏折量 ~ 1/b（b=到黑洞中心的相机坐标距离）——
+    // 核心区最强，向外按反比长尾衰减（越远越轻但一直延伸），
+    // 只在贴近窗口边缘（uvWin）处快速收零，保证与真实桌面无缝衔接。
+    // 范围滑块放大画布后，长尾自然铺满新增区域；uLensStr 整体缩放扭曲量
+    float distR = length(uv);
+    // 范围滑块直接控制透镜覆盖圆的大小：
+    // <100% 时外边界从窗口边缘(.47)向黑洞收缩(最小约.14)，透镜盘肉眼可见变小；
+    // >100% 时边界保持窗口边缘，靠画布扩大铺开长尾（见 uv 计算）
+    float cut = mix(.14, .47, clamp(uLensRange, 0., 1.));
+    float ramp = .10 / max(distR, .10);
+    ramp *= 1. - smoothstep(cut*.78, cut, length(uvWin));
+    ramp *= smoothstep(.0015, .01, deflMag);   // 无偏折区不显示
+    ramp = clamp(ramp * uLensStr, 0., 1.);
+    lensStrength = ramp;
+
+    // 位移量按 ramp 渐入归零：透镜外缘位移=0，与真实背景逐像素重合，
+    // 实心覆盖也无接缝。位移像素量除以范围倍率——与黑洞物理尺寸挂钩而非窗口尺寸
+    vec2 devScr = vec2(dot(dev,rt), dot(dev,up)) * (uRes.y*.6/max(uLensRange,1.)) * (ramp*ramp);
+    vec2 devPix = mat2(rc, rsn, -rsn, rc) * devScr;
+    devPix.y = -devPix.y;
+
+    vec2 fragPix = gl_FragCoord.xy / uRes;
+    vec2 winPx = uWinRect.xy + vec2(fragPix.x, 1.-fragPix.y)*uWinRect.zw;
+    vec2 duv = (winPx + devPix) / uScreen;
+
+    if(duv.x > 0. && duv.x < 1. && duv.y > 0. && duv.y < 1.){
+      deskCol = texture2D(uDesk, duv).rgb;   // 原色，无任何映射
+    } else {
+      lensStrength = 0.;
+    }
+  }
+
+  // ---- 合成（预乘 alpha）----
+  // 透镜区完全不透明：显示的就是弯折后的桌面画面本身，不与底下背景半透混合。
+  // 平滑感靠"位移渐入"保证——外缘位移~0 时画面与真实背景一致，看不出边界。
+  float alpha;
+  vec3 premult;
+  if(captured){
+    alpha = 1.;
+    premult = diskCol;   // 穿盘后落入视界的光线保留盘的累积发光——正面盘不中断
+  } else {
+    // 盘面渐隐（薄纱模式）：外圈发光不变、只降遮挡度——桌面透过发光的盘隐约可见，
+    // 盘的轮廓和长度不变（不会像"缩小"）
+    float veil = veilW > 1e-4 ? veilN / veilW : 1.;
+    float dsOcc = diskStrength * veil;
+    float lensA = smoothstep(0., .12, lensStrength);   // 快速升到 1：透镜区实心
+    float lensW = lensA * (1. - dsOcc);
+    alpha = clamp(dsOcc + lensW, 0., 1.);
+    premult = diskCol * diskStrength + deskCol * lensW;
+  }
+
+  // 窗口边缘保险渐隐（正圆，按窗口坐标——范围放大时始终贴窗口边缘）
+  float rad = length(uvWin);
+  float edgeFade = 1. - smoothstep(.44, .495, rad);
+  alpha *= edgeFade;
+  premult *= edgeFade;
+
+  // 抖动：打散 8-bit alpha 量化条带（烟带渐变处的等高线感）
+  alpha += (hash21(gl_FragCoord.xy + uTime) - .5) / 255.;
+  alpha = clamp(alpha, 0., 1.);
+
+  gl_FragColor = vec4(premult, alpha);
+}
+`;
+
+function compile(t,s){
+  const sh = gl.createShader(t);
+  gl.shaderSource(sh,s); gl.compileShader(sh);
+  if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS)){
+    const info = gl.getShaderInfoLog(sh);
+    fatal('Shader 编译失败:\n' + info);
+    throw new Error(info);
+  }
+  return sh;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsrc));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsrc));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(prog,'aPos');
+gl.enableVertexAttribArray(loc);
+gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+
+const U = n => gl.getUniformLocation(prog, n);
+const uRes=U('uRes'), uTime=U('uTime'), uFeed=U('uFeed'), uSuck=U('uSuck'),
+      uDesk=U('uDesk'), uHasDesk=U('uHasDesk'), uWinRect=U('uWinRect'), uScreen=U('uScreen'),
+      uColI=U('uColI'), uColM=U('uColM'), uColO=U('uColO'),
+      uLensStr=U('uLensStr'), uLensRange=U('uLensRange'),
+      uSmokeW=U('uSmokeW'), uSpin=U('uSpin'), uSmokeFade=U('uSmokeFade'), uDiskFade=U('uDiskFade'),
+      uBinGlow=U('uBinGlow');
+
+// ---------- 外观设置：三段颜色 + 亮度 + 透镜（设置面板实时推送 + 启动恢复）----------
+// 基准强度：默认色在此强度下即 v25 的原始配色（蓝白/黄橙/红褐）
+const ZONE_BASE = { inner: 2.9, mid: 2.7, outer: 1.35 };
+const APPEARANCE_DEFAULT = {
+  inner: { color: '#a7c2ff', bright: 1 },
+  mid:   { color: '#ffb434', bright: 1 },
+  outer: { color: '#ff5f35', bright: 1 },
+  lens:  { strength: 1, range: 1 },
+  smoke: { width: 6.8, fade: 1.7, diskFade: 0 }
+};
+let appearance = JSON.parse(JSON.stringify(APPEARANCE_DEFAULT));
+ipcRenderer.on('appearance', (e, a) => {
+  if (a && a.inner && a.mid && a.outer) {
+    if (!a.lens) a.lens = { strength: 1, range: 1 };
+    if (!a.smoke) a.smoke = { width: 6.8, fade: 1.7, diskFade: 0 };
+    if (a.smoke.diskFade === undefined) a.smoke.diskFade = 0;
+    if (typeof a.spin !== 'number') a.spin = 1;
+    appearance = a;
+  }
+});
+
+function hex2rgb(h) {
+  const v = parseInt(h.slice(1), 16);
+  return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
+}
+function zoneVec(z, base) {
+  const c = hex2rgb(appearance[z].color);
+  const k = base * appearance[z].bright;
+  return [c[0] * k, c[1] * k, c[2] * k];
+}
+
+let feed = 0, suck = 0;
+// 喂食亮度包络：不再瞬间跳到1，而是渐亮(约0.7s)→短暂保持→缓慢渐暗(约3s)回到原亮度
+let feedTarget = 0, feedHold = 0;
+ipcRenderer.on('feed', (e, f) => { if (f > 0) { feedTarget = 1; } });
+
+// 状态感知：回收站是否有文件 → 进食态(持续炽亮) / 空腹(暗淡)
+let binHasFiles = false, binGlow = 0;
+ipcRenderer.on('bin-state', (e, s) => {
+  if (s && typeof s.hasFiles === 'boolean') binHasFiles = s.hasFiles;
+});
+
+// ---------- 拖放：文件坠入黑洞 ----------
+let suckTarget = 0;
+addEventListener('dragover', e => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; suckTarget = Math.min(suckTarget + .08, .6); });
+addEventListener('dragleave', e => { e.preventDefault(); suckTarget = 0; });
+addEventListener('drop', async e => {
+  e.preventDefault();
+  const paths = [...e.dataTransfer.files].map(f => webUtils.getPathForFile(f)).filter(Boolean);
+  if (paths.length) {
+    suckTarget = 1.0;
+    const n = await ipcRenderer.invoke('trash', paths);
+    if (n > 0) feedTarget = 1;
+  }
+});
+addEventListener('dblclick', () => ipcRenderer.send('open-bin'));
+addEventListener('contextmenu', e => { e.preventDefault(); ipcRenderer.send('empty-bin'); });
+
+// ---------- 挂件拖动：左键按住黑洞移动 5px 后开始拖动 ----------
+let pressPos = null, widgetDragging = false;
+addEventListener('mousedown', e => {
+  if (e.button === 0) pressPos = { x: e.screenX, y: e.screenY };
+});
+addEventListener('mousemove', e => {
+  if (widgetDragging && e.buttons === 0) {
+    widgetDragging = false; pressPos = null;
+    ipcRenderer.send('drag-end');
+    return;
+  }
+  if (pressPos && !widgetDragging) {
+    const dx = e.screenX - pressPos.x, dy = e.screenY - pressPos.y;
+    if (dx*dx + dy*dy > 25) {
+      widgetDragging = true;
+      ipcRenderer.send('drag-start');
+    }
+  }
+});
+addEventListener('mouseup', () => {
+  pressPos = null;
+  if (widgetDragging) { widgetDragging = false; ipcRenderer.send('drag-end'); }
+});
+addEventListener('blur', () => {
+  pressPos = null;
+  if (widgetDragging) { widgetDragging = false; ipcRenderer.send('drag-end'); }
+});
+
+const t0 = performance.now();
+let lastFrame = 0;
+(function frame(now){
+  requestAnimationFrame(frame);
+  // 帧率上限 30fps：GPU 负载减半，转动动画依然流畅
+  if (now - lastFrame < 31) return;
+  lastFrame = now;
+  // uTime 有界化：按循环平流周期(24s)的整数倍回绕。回绕点上 uTime/24 的小数
+  // 部分完全一致（shader里所有相位都经由 fract(uTime/24) 推导），画面零跳变；
+  // 传给GPU的数值永远 < 24000，float32 满精度，挂多少天都不会精度退化。
+  // 旋臂的 omega*ph 相位也由片段相位ph推导，同样有界
+  const t = ((performance.now()-t0)/1000) % 24000;
+  // 吸入辉光缓动：向目标值渐变（拖入时渐亮，落盘后渐暗），不再瞬间跳变
+  suckTarget = Math.max(0, suckTarget - .012);
+  suck += (suckTarget - suck) * .06;
+  binGlow += ((binHasFiles ? 1 : 0) - binGlow) * .035;   // 进食态缓动
+  // 喂食亮度包络：渐亮(约0.6s) → 顶峰短暂保持(约0.8s) → 缓慢渐暗(约3s)回原亮度
+  if (feedTarget > 0) {
+    feed += (1 - feed) * .09;
+    if (feed > .96) { feedHold++; if (feedHold > 24) { feedTarget = 0; feedHold = 0; } }
+  } else {
+    feed = Math.max(0, feed - .011);
+  }
+
+  const has = uploadDesk() ? 1 : 0;
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, deskTex);
+  gl.uniform1i(uDesk, 0);
+  gl.uniform1f(uHasDesk, has);
+
+  if (winInfo) {
+    const s = winInfo.scale || 1;   // DPI 修正：窗口逻辑坐标 → 物理像素
+    // 关键：减去所在屏幕的原点偏移——副屏全局坐标带偏移(如 x 从 1920 起)，
+    // 捕获画面的 (0,0) 是该屏左上角，必须用屏内相对坐标
+    gl.uniform4f(uWinRect,
+      (winInfo.win.x - winInfo.screen.x) * s,
+      (winInfo.win.y - winInfo.screen.y) * s,
+      winInfo.win.width * s, winInfo.win.height * s);
+    gl.uniform2f(uScreen, winInfo.screen.width * s, winInfo.screen.height * s);
+  }
+
+  gl.clearColor(0,0,0,0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.uniform2f(uRes, canvas.width, canvas.height);
+  gl.uniform1f(uTime, t);
+  gl.uniform1f(uFeed, feed);
+  gl.uniform1f(uSuck, suck);
+  gl.uniform3fv(uColI, zoneVec('inner', ZONE_BASE.inner));
+  gl.uniform3fv(uColM, zoneVec('mid',   ZONE_BASE.mid));
+  gl.uniform3fv(uColO, zoneVec('outer', ZONE_BASE.outer));
+  const lens = appearance.lens || { strength: 1, range: 1 };
+  gl.uniform1f(uLensStr, lens.strength);
+  gl.uniform1f(uLensRange, lens.range);
+  const smoke = appearance.smoke || { width: 6.8, fade: 1.7, diskFade: 0 };
+  gl.uniform1f(uSmokeW, smoke.width);
+  gl.uniform1f(uSmokeFade, smoke.fade);
+  gl.uniform1f(uDiskFade, smoke.diskFade || 0);
+  gl.uniform1f(uSpin, (typeof appearance.spin === 'number') ? appearance.spin : 1);
+  gl.uniform1f(uBinGlow, binGlow);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+})(0);
+</script>
+</body>
+</html>
