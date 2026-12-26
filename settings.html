@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<title>黑洞外观设置</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 18px 22px;
+    font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+    background: #14161c; color: #d8dbe2;
+    user-select: none;
+  }
+  h1 { font-size: 15px; margin: 0 0 14px; font-weight: 600; color: #fff; }
+  .zone {
+    background: #1d2029; border-radius: 10px;
+    padding: 12px 14px; margin-bottom: 12px;
+  }
+  .zone-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+  .zone-name { font-size: 13px; font-weight: 600; }
+  input[type="color"] {
+    width: 44px; height: 26px; border: none; border-radius: 6px;
+    background: none; padding: 0; cursor: pointer;
+  }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .row label { font-size: 12px; color: #9aa0ad; width: 30px; }
+  input[type="range"] { flex: 1; accent-color: #7a9bff; cursor: pointer; }
+  .val { font-size: 12px; color: #9aa0ad; width: 42px; text-align: right; }
+  .btns { display: flex; gap: 10px; margin-top: 4px; }
+  button {
+    flex: 1; padding: 8px 0; border: none; border-radius: 8px;
+    font-size: 13px; cursor: pointer;
+    background: #2a2e3b; color: #d8dbe2;
+  }
+  button:hover { background: #343948; }
+  .hint { font-size: 11px; color: #6b7280; margin-top: 10px; line-height: 1.6; }
+</style>
+</head>
+<body>
+<h1>吸积盘外观</h1>
+<div id="zones"></div>
+
+<h1 style="margin-top:18px">引力透镜</h1>
+<div class="zone">
+  <div class="row">
+    <label style="width:56px">扭曲强度</label>
+    <input type="range" id="lens_str" min="0" max="300" step="10">
+    <span class="val" id="lens_str_v"></span>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <label style="width:56px">范围</label>
+    <input type="range" id="lens_rng" min="10" max="300" step="10">
+    <span class="val" id="lens_rng_v"></span>
+  </div>
+</div>
+
+<h1 style="margin-top:18px">烟带（吸积盘外缘）</h1>
+<div class="zone">
+  <div class="row">
+    <label style="width:56px">宽度</label>
+    <input type="range" id="smoke_w" min="50" max="200" step="5">
+    <span class="val" id="smoke_w_v"></span>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <label style="width:56px">渐隐长度</label>
+    <input type="range" id="smoke_f" min="40" max="300" step="10">
+    <span class="val" id="smoke_f_v"></span>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <label style="width:56px">盘面渐隐</label>
+    <input type="range" id="disk_f" min="0" max="100" step="5">
+    <span class="val" id="disk_f_v"></span>
+  </div>
+</div>
+
+<h1 style="margin-top:18px">转动</h1>
+<div class="zone">
+  <div class="row">
+    <label style="width:56px">转速</label>
+    <input type="range" id="spin_s" min="10" max="300" step="10">
+    <span class="val" id="spin_s_v"></span>
+  </div>
+</div>
+
+<div class="btns">
+  <button id="reset">恢复默认</button>
+</div>
+<div class="hint">拖动滑块实时生效，设置自动保存，下次启动自动恢复。透镜强度 0% 可完全关闭扭曲。渐隐长度越大，烟带融入背景越绵长。</div>
+
+<script>
+const { ipcRenderer } = require('electron');
+
+const ZONES = [
+  { key: 'inner', name: '内侧（默认蓝白）' },
+  { key: 'mid',   name: '中间（默认黄橙）' },
+  { key: 'outer', name: '外侧（默认红褐）' }
+];
+
+let appearance = null;
+
+function push() {
+  ipcRenderer.send('appearance-update', appearance);
+}
+
+function build() {
+  const root = document.getElementById('zones');
+  root.innerHTML = '';
+  for (const z of ZONES) {
+    const st = appearance[z.key];
+    const div = document.createElement('div');
+    div.className = 'zone';
+    div.innerHTML =
+      '<div class="zone-head">' +
+        '<span class="zone-name">' + z.name + '</span>' +
+        '<input type="color" id="c_' + z.key + '">' +
+      '</div>' +
+      '<div class="row">' +
+        '<label>亮度</label>' +
+        '<input type="range" id="b_' + z.key + '" min="20" max="250" step="5">' +
+        '<span class="val" id="v_' + z.key + '"></span>' +
+      '</div>';
+    root.appendChild(div);
+
+    const cEl = div.querySelector('#c_' + z.key);
+    const bEl = div.querySelector('#b_' + z.key);
+    const vEl = div.querySelector('#v_' + z.key);
+    cEl.value = st.color;
+    bEl.value = Math.round(st.bright * 100);
+    vEl.textContent = Math.round(st.bright * 100) + '%';
+
+    cEl.addEventListener('input', () => {
+      appearance[z.key].color = cEl.value;
+      push();
+    });
+    bEl.addEventListener('input', () => {
+      appearance[z.key].bright = bEl.value / 100;
+      vEl.textContent = bEl.value + '%';
+      push();
+    });
+  }
+}
+
+function buildLens() {
+  if (!appearance.lens) appearance.lens = { strength: 1, range: 1 };
+  const sEl = document.getElementById('lens_str');
+  const rEl = document.getElementById('lens_rng');
+  const sV = document.getElementById('lens_str_v');
+  const rV = document.getElementById('lens_rng_v');
+  sEl.value = Math.round(appearance.lens.strength * 100);
+  rEl.value = Math.round(appearance.lens.range * 100);
+  sV.textContent = sEl.value + '%';
+  rV.textContent = rEl.value + '%';
+  sEl.oninput = () => {
+    appearance.lens.strength = sEl.value / 100;
+    sV.textContent = sEl.value + '%';
+    push();
+  };
+  rEl.oninput = () => {
+    appearance.lens.range = rEl.value / 100;
+    rV.textContent = rEl.value + '%';
+    push();
+  };
+}
+
+function buildSmoke() {
+  if (!appearance.smoke) appearance.smoke = { width: 6.8, fade: 1.7 };
+  const wEl = document.getElementById('smoke_w');
+  const fEl = document.getElementById('smoke_f');
+  const wV = document.getElementById('smoke_w_v');
+  const fV = document.getElementById('smoke_f_v');
+  // 宽度：100% = 默认 6.8
+  wEl.value = Math.round(appearance.smoke.width / 6.8 * 100);
+  wV.textContent = wEl.value + '%';
+  // 渐隐长度：滑块越大尾巴越长 → 系数反向映射（100% = 默认 1.7）
+  fEl.value = Math.round(1.7 / appearance.smoke.fade * 100);
+  fV.textContent = fEl.value + '%';
+  wEl.oninput = () => {
+    appearance.smoke.width = 6.8 * wEl.value / 100;
+    wV.textContent = wEl.value + '%';
+    push();
+  };
+  fEl.oninput = () => {
+    appearance.smoke.fade = 1.7 * 100 / fEl.value;
+    fV.textContent = fEl.value + '%';
+    push();
+  };
+  // 盘面渐隐：0%=关闭（默认），100% 时从盘中部向外强烈淡出（系数 0~0.55）
+  const dEl = document.getElementById('disk_f');
+  const dV = document.getElementById('disk_f_v');
+  if (appearance.smoke.diskFade === undefined) appearance.smoke.diskFade = 0;
+  dEl.value = Math.round(appearance.smoke.diskFade / 0.55 * 100);
+  dV.textContent = dEl.value + '%';
+  dEl.oninput = () => {
+    appearance.smoke.diskFade = 0.55 * dEl.value / 100;
+    dV.textContent = dEl.value + '%';
+    push();
+  };
+}
+
+function buildSpin() {
+  if (typeof appearance.spin !== 'number') appearance.spin = 1;
+  const sEl = document.getElementById('spin_s');
+  const sV = document.getElementById('spin_s_v');
+  sEl.value = Math.round(appearance.spin * 100);
+  sV.textContent = sEl.value + '%';
+  sEl.oninput = () => {
+    appearance.spin = sEl.value / 100;
+    sV.textContent = sEl.value + '%';
+    push();
+  };
+}
+
+document.getElementById('reset').addEventListener('click', async () => {
+  appearance = await ipcRenderer.invoke('appearance-reset');
+  build();
+  buildLens();
+  buildSmoke();
+  buildSpin();
+});
+
+(async () => {
+  appearance = await ipcRenderer.invoke('appearance-get');
+  build();
+  buildLens();
+  buildSmoke();
+  buildSpin();
+})();
+</script>
+</body>
+</html>
